@@ -31,6 +31,26 @@ endif()
 
 find_package(Threads REQUIRED)
 
+# {fmt}: 优先使用宿主/系统提供的包；没有时回退到固定版本源码构建。
+if(NOT TARGET fmt::fmt-header-only)
+    find_package(fmt CONFIG QUIET)
+endif()
+if(NOT TARGET fmt::fmt-header-only)
+    include(FetchContent)
+    set(FMT_DOC OFF CACHE BOOL "" FORCE)
+    set(FMT_TEST OFF CACHE BOOL "" FORCE)
+    set(FMT_INSTALL OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(fmt
+        URL https://github.com/fmtlib/fmt/archive/refs/tags/12.2.0.tar.gz
+        URL_HASH SHA256=8b852bb5aa6e7d8564f9e81394055395dd1d1936d38dfd3a17792a02bebd7af0
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(fmt)
+endif()
+if(NOT TARGET fmt::fmt-header-only)
+    message(FATAL_ERROR "fmt::fmt-header-only target is required (install {fmt} or allow FetchContent)")
+endif()
+
 # 头文件库：头文件使用 C++20（string_view / span / jthread）。
 add_library(lcz_log_system INTERFACE)
 add_library(lcz::log_system ALIAS lcz_log_system)
@@ -43,7 +63,12 @@ target_include_directories(lcz_log_system
 )
 
 target_compile_features(lcz_log_system INTERFACE cxx_std_20)
-target_link_libraries(lcz_log_system INTERFACE Threads::Threads)
+# 构建树内直接复用 fmt 目标；安装后的依赖由 package config 追加，避免把
+# FetchContent 的 fmt 目标误算进 lcz_log_system 的导出集合。
+target_link_libraries(lcz_log_system INTERFACE
+    Threads::Threads
+    $<BUILD_INTERFACE:fmt::fmt-header-only>
+)
 
 if(LCZ_LOG_SYSTEM_TOP_LEVEL)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

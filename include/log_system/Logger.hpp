@@ -514,16 +514,17 @@
 #include <unordered_map>
 #include <cassert>
 #include <iostream>
-#include <sstream>
 #include <memory>
 #include <vector>
 #include <string>
+#include <string_view>
 #include <span>
 #include "utility.hpp"
 #include "level.hpp"
 #include "Logformat.hpp"
 #include "sink.hpp"
 #include "looper.hpp"
+#include "detail/arg_codec.hpp"
 
 namespace lcz
 {
@@ -556,120 +557,66 @@ public:
         _limit_level.store(level);
     }
 
-    // 供日志宏在调用点提前判断：fmt 形参是 const std::string&，字面量在参数
-    // 传递时就会构造 std::string；函数体内的级别检查省不掉这次分配。
+    // 供日志宏在调用点提前判断级别；类型化 log 接口也会在内部复用该检查。
     bool shouldLog(LogLevel::value level) const {
         return !(level < _limit_level.load());
     }
 
+    // 类型化 fmt 接口：格式串在编译期校验，级别过滤通过后才编码参数并格式化。
+    template <typename... Args>
+    void log(LogLevel::value level, fmt::format_string<Args...> fmt_str, Args&&... args)
+    {
+        logFormatted(level, {}, 0, fmt_str.get(), std::forward<Args>(args)...);
+    }
+
+    // 带显式调用点位置信息的类型化接口，供包装宏或上层封装使用。
+    template <typename... Args>
+    void logAt(LogLevel::value level, std::string_view file, size_t line,
+               fmt::format_string<Args...> fmt_str, Args&&... args)
+    {
+        logFormatted(level, file, line, fmt_str.get(), std::forward<Args>(args)...);
+    }
+
+    // 以下五个级别方法保持 printf 风格（%d/%s 等），仅作为兼容入口。
+    // 新代码推荐使用 log(level, "{}", ...) 的类型化接口。
     void Debug(std::string_view file, size_t line, const std::string& fmt, ...)
     {
-        if (LogLevel::value::DEBUG < _limit_level.load()) return;
-
         va_list vl;
         va_start(vl, fmt);
-        char* res = nullptr;
-        int ret = vasprintf(&res, fmt.c_str(), vl);
+        logPrintf(LogLevel::value::DEBUG, file, line, fmt, vl);
         va_end(vl);
-
-        if (ret < 0) {
-            std::cerr << "vasprintf failed: memory allocation error" << std::endl;
-            return;
-        }
-
-        Logmsg msg(LogLevel::value::DEBUG, file, line, getLogger(), res);
-        std::stringstream ss;
-        _formatter->format(ss, msg);
-        log(ss.str());
-        free(res);
     }
 
     void Info(std::string_view file, size_t line, const std::string& fmt, ...)
     {
-        if (LogLevel::value::INFO < _limit_level.load()) return;
-
         va_list vl;
         va_start(vl, fmt);
-        char* res = nullptr;
-        int ret = vasprintf(&res, fmt.c_str(), vl);
+        logPrintf(LogLevel::value::INFO, file, line, fmt, vl);
         va_end(vl);
-
-        if (ret < 0) {
-            std::cerr << "vasprintf failed: memory allocation error" << std::endl;
-            return;
-        }
-
-        Logmsg msg(LogLevel::value::INFO, file, line, getLogger(), res);
-        std::stringstream ss;
-        _formatter->format(ss, msg);
-        log(ss.str());
-        free(res);
     }
 
     void Warn(std::string_view file, size_t line, const std::string& fmt, ...)
     {
-        if (LogLevel::value::WARN < _limit_level.load()) return;
-
         va_list vl;
         va_start(vl, fmt);
-        char* res = nullptr;
-        int ret = vasprintf(&res, fmt.c_str(), vl);
+        logPrintf(LogLevel::value::WARN, file, line, fmt, vl);
         va_end(vl);
-
-        if (ret < 0) {
-            std::cerr << "vasprintf failed: memory allocation error" << std::endl;
-            return;
-        }
-
-        Logmsg msg(LogLevel::value::WARN, file, line, getLogger(), res);
-        std::stringstream ss;
-        _formatter->format(ss, msg);
-        log(ss.str());
-        free(res);
     }
 
     void Error(std::string_view file, size_t line, const std::string& fmt, ...)
     {
-        if (LogLevel::value::ERROR < _limit_level.load()) return;
-
         va_list vl;
         va_start(vl, fmt);
-        char* res = nullptr;
-        int ret = vasprintf(&res, fmt.c_str(), vl);
+        logPrintf(LogLevel::value::ERROR, file, line, fmt, vl);
         va_end(vl);
-
-        if (ret < 0) {
-            std::cerr << "vasprintf failed: memory allocation error" << std::endl;
-            return;
-        }
-
-        Logmsg msg(LogLevel::value::ERROR, file, line, getLogger(), res);
-        std::stringstream ss;
-        _formatter->format(ss, msg);
-        log(ss.str());
-        free(res);
     }
 
     void Fatal(std::string_view file, size_t line, const std::string& fmt, ...)
     {
-        if (LogLevel::value::FATAL < _limit_level.load()) return;
-
         va_list vl;
         va_start(vl, fmt);
-        char* res = nullptr;
-        int ret = vasprintf(&res, fmt.c_str(), vl);
+        logPrintf(LogLevel::value::FATAL, file, line, fmt, vl);
         va_end(vl);
-
-        if (ret < 0) {
-            std::cerr << "vasprintf failed: memory allocation error" << std::endl;
-            return;
-        }
-
-        Logmsg msg(LogLevel::value::FATAL, file, line, getLogger(), res);
-        std::stringstream ss;
-        _formatter->format(ss, msg);
-        log(ss.str());
-        free(res);
     }
 
 protected:
@@ -680,6 +627,62 @@ protected:
     std::vector<LogSink::ptr> _logsink;       // 日志落地器智能指针数组
 
     virtual void log(std::span<const char> data) = 0;
+
+    // 类型化日志的统一前端路径：只有级别过滤通过后才编码/格式化并提交异步队列。
+    template <typename... Args>
+    void logFormatted(LogLevel::value level, std::string_view file, size_t line,
+                      fmt::string_view format, Args&&... args)
+    {
+        logInternal(level, file, line, [&](std::string& payload) -> bool {
+            try {
+                detail::EncodedArgs<Args...> encoded(std::forward<Args>(args)...);
+                detail::format_encoded(payload, format, encoded);
+                return true;
+            } catch (const fmt::format_error& e) {
+                std::cerr << "[LCZ_LOG] log format error: " << e.what() << std::endl;
+                return false;
+            }
+        });
+    }
+
+    // printf 兼容路径：一次缓冲区分配，已通过级别过滤后才执行 vsnprintf。
+    void logPrintf(LogLevel::value level, std::string_view file, size_t line,
+                   const std::string& fmt, va_list vl)
+    {
+        logInternal(level, file, line, [&](std::string& payload) -> bool {
+            va_list args;
+            va_copy(args, vl);
+            int needed = vsnprintf(nullptr, 0, fmt.c_str(), args);
+            va_end(args);
+            if (needed < 0) {
+                std::cerr << "vasprintf failed: memory allocation error" << std::endl;
+                return false;
+            }
+            if (needed == 0) return true;
+
+            payload.resize(static_cast<size_t>(needed) + 1);
+            va_list args2;
+            va_copy(args2, vl);
+            vsnprintf(payload.data(), payload.size(), fmt.c_str(), args2);
+            va_end(args2);
+            payload.resize(static_cast<size_t>(needed));
+            return true;
+        });
+    }
+
+    // 统一的级别过滤、Logmsg 构造、格式化和提交入口。
+    template <typename PayloadBuilder>
+    void logInternal(LogLevel::value level, std::string_view file, size_t line,
+                     PayloadBuilder&& build_payload)
+    {
+        if (!shouldLog(level)) return;
+        std::string payload;
+        if (!std::forward<PayloadBuilder>(build_payload)(payload)) return;
+        Logmsg msg(level, file, line, getLogger(), std::move(payload));
+        std::string output;
+        _formatter->formatTo(output, msg);
+        log(std::span<const char>(output.data(), output.size()));
+    }
 
     // 仅允许 LoggerManager 调整名称，避免与 name->logger 映射不一致
     void setLoggerNameUnsafe(const std::string& new_name) {
@@ -697,6 +700,8 @@ public:
     SyncLogger(const std::string& logger_name, Formatter::ptr formatter, LogLevel::value level, const std::vector<LogSink::ptr>& logsink)
         : Logger(logger_name, formatter, level, logsink)
     {}
+
+    using Logger::log;
 
     virtual void log(std::span<const char> data) override
     {
@@ -721,6 +726,8 @@ public:
               std::bind(&AsyncLogger::reallog, this, std::placeholders::_1),
               looper_type))
     {}
+
+    using Logger::log;
 
     virtual void log(std::span<const char> data) override
     {

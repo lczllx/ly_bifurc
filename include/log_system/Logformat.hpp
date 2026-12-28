@@ -13,11 +13,16 @@
 #include<memory>
 #include<vector>
 #include<cassert>
-#include<sstream>
 #include<utility>
+#include<charconv>
+#include<iterator>
+#include<string>
+#include<string_view>
+#include<fmt/format.h>
+#include<fmt/std.h>
 
 namespace lcz
-{ 
+{
     //抽象格式化子项基类
       class FormatItem
       {
@@ -60,7 +65,7 @@ namespace lcz
        private:
             std::string _time_format;//时间格式
       };
-      
+
       class FileFormatItem:public FormatItem
       {
         public:
@@ -68,7 +73,7 @@ namespace lcz
         {
             os<<msg._file;
         }
-      }; 
+      };
       class LineFormatItem:public FormatItem
       {
         public:
@@ -76,7 +81,7 @@ namespace lcz
         {
             os<<msg._line;
         }
-      }; 
+      };
       class ThreadFormatItem:public FormatItem
       {
         public:
@@ -84,7 +89,7 @@ namespace lcz
         {
             os<<msg._tid;
         }
-      }; 
+      };
       class LoggerFormatItem:public FormatItem
       {
         public:
@@ -92,7 +97,7 @@ namespace lcz
         {
            os<<msg._logger;
         }
-      }; 
+      };
       class TabFormatItem:public FormatItem
       {
         public:
@@ -100,8 +105,8 @@ namespace lcz
         {
               os<<"\t";
         }
-        
-      }; 
+
+      };
       class NlineFormatItem:public FormatItem
       {
         public:
@@ -109,8 +114,8 @@ namespace lcz
         {
               os<<"\n";
         }
-        
-      }; 
+
+      };
       //解析出来的其他字符串
       class OtherFormatItem:public FormatItem
       {
@@ -167,14 +172,93 @@ namespace lcz
             }
 
         }
+        //直接追加到自有字符串，前端热路径避免 stringstream 与额外拷贝。
+        void formatTo(std::string &out,const Logmsg &msg) const
+        {
+            if (_tokens.empty())
+            {
+                static bool once = false;
+                if (!once) { std::cerr << "[LCZ_LOG] format() with empty _items, raw output\n"; once = true; }
+                out.append(msg._payload);
+                return;
+            }
+
+            size_t estimate = _fixed_estimate + msg._payload.size() +
+                              msg._file.size() + msg._logger.size();
+            out.reserve(out.size() + estimate);
+
+            for (const auto &token : _tokens)
+            {
+                switch (token.kind)
+                {
+                    case TokenKind::Time:
+                    {
+                        struct tm t;
+                        localtime_r(&msg._time, &t);
+                        char buf[64] = {0};
+                        strftime(buf, 63, token.text.c_str(), &t);
+                        out.append(buf);
+                        break;
+                    }
+                    case TokenKind::Tab:
+                        out.push_back('\t');
+                        break;
+                    case TokenKind::Thread:
+                        fmt::format_to(std::back_inserter(out), "{}", msg._tid);
+                        break;
+                    case TokenKind::Level:
+                        out.append(LogLevel::toString(msg._level));
+                        break;
+                    case TokenKind::Logger:
+                        out.append(msg._logger);
+                        break;
+                    case TokenKind::File:
+                        out.append(msg._file);
+                        break;
+                    case TokenKind::Line:
+                    {
+                        char buf[32];
+                        auto result = std::to_chars(buf, buf + sizeof(buf), msg._line);
+                        out.append(buf, static_cast<size_t>(result.ptr - buf));
+                        break;
+                    }
+                    case TokenKind::Message:
+                        out.append(msg._payload);
+                        break;
+                    case TokenKind::Newline:
+                        out.push_back('\n');
+                        break;
+                    case TokenKind::Literal:
+                        out.append(token.text);
+                        break;
+                }
+            }
+        }
         std::string format(const Logmsg &msg)
         {
-
-            std::stringstream ss;
-            format(ss,msg);
-            return ss.str();//返回格式化后的字符串
+            std::string out;
+            formatTo(out, msg);
+            return out;//返回格式化后的字符串
         }
         private:
+        enum class TokenKind
+        {
+            Time,
+            Tab,
+            Thread,
+            Level,
+            Logger,
+            File,
+            Line,
+            Message,
+            Newline,
+            Literal
+        };
+        struct PatternToken
+        {
+            TokenKind kind;
+            std::string text;
+        };
         //解析_pattern
         bool parsePattern()
         {
@@ -237,22 +321,41 @@ namespace lcz
                   return false;
                }
                 pos++;//跳过}
-              
+
             }
             //将key和val存入fmt_order
             fmt_order.push_back(std::make_pair(key,val));
             key.clear();
             val.clear();
           }
+          if(val.size())
+          {
+            fmt_order.push_back(std::make_pair("other",val));
+          }
 
-          //根据fmt_order生成_items数组
+          //根据fmt_order生成_items数组和直接追加用的token
           for(auto &it:fmt_order)
           {
             _items.push_back(createFormatItem(it.first,it.second));
+            _tokens.push_back(createPatternToken(it.first,it.second));
+          }
+          _fixed_estimate = 0;
+          for (const auto &token : _tokens)
+          {
+            switch (token.kind)
+            {
+              case TokenKind::Time: _fixed_estimate += 63; break;
+              case TokenKind::Thread: _fixed_estimate += 24; break;
+              case TokenKind::Level: _fixed_estimate += 8; break;
+              case TokenKind::Line: _fixed_estimate += 24; break;
+              case TokenKind::Tab:
+              case TokenKind::Newline: _fixed_estimate += 1; break;
+              case TokenKind::Literal: _fixed_estimate += token.text.size(); break;
+              default: break;
+            }
           }
           return true;
         }
-        private:
         //根据不同的格式化字符创建不同的格式化子项对象
         FormatItem::ptr createFormatItem(const std::string &key,const std::string &val)
         {
@@ -266,11 +369,27 @@ namespace lcz
             else if (key == "m") return std::make_shared<MsgFormatItem>();
             else if (key == "n") return std::make_shared<NlineFormatItem>();
             else if (key == "other") return std::make_shared<OtherFormatItem>(val);
-            
+
             return std::make_shared<OtherFormatItem>("%" + key + val);
         }
-        private: 
+        PatternToken createPatternToken(const std::string &key,const std::string &val) const
+        {
+            if (key == "d") return {TokenKind::Time, val};
+            else if (key == "T") return {TokenKind::Tab, {}};
+            else if (key == "t") return {TokenKind::Thread, {}};
+            else if (key == "p") return {TokenKind::Level, {}};
+            else if (key == "c") return {TokenKind::Logger, {}};
+            else if (key == "f") return {TokenKind::File, {}};
+            else if (key == "l") return {TokenKind::Line, {}};
+            else if (key == "m") return {TokenKind::Message, {}};
+            else if (key == "n") return {TokenKind::Newline, {}};
+            else if (key == "other") return {TokenKind::Literal, val};
+            return {TokenKind::Literal, "%" + key + val};
+        }
+        private:
             std::string _pattern;//格式化规则字符串
             std::vector<FormatItem::ptr> _items;//格式化子项数组
+            std::vector<PatternToken> _tokens;//直接追加路径的解析结果
+            size_t _fixed_estimate{0};//固定字段的保守长度上界
       };
 }

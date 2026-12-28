@@ -26,9 +26,9 @@ inline Logger::ptr getrootLogger() {
 
 }  // namespace lcz
 
-// 级别检查放在宏里：被关闭的级别不在调用点构造 fmt 的 std::string。
-// Logger 的 fmt 形参是 const std::string&，字面量在参数传递时就会分配，
-// 函数体内的级别检查只能跳过格式化，跳不过这次堆分配。
+// 级别检查放在宏里：被关闭的级别不求值实参，也不调用 Logger 的 printf 兼容入口。
+// Logger 旧接口的 fmt 形参仍是 const std::string&，字面量可能在参数传递时构造；
+// 新代码可直接使用 logger->log(level, "{}", ...) 的类型化 fmt 接口。
 // 每次日志操作只取一次根日志器快照，避免 shouldLog 与写入落到不同实例上。
 #define LCZ_DEBUG(fmt, ...)                                                     \
     do {                                                                        \

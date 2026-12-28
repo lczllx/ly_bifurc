@@ -6,6 +6,9 @@
 
 #include<iostream>
 #include<ctime>
+#include<utility>
+#include<string>
+#include<string_view>
 #include"level.hpp"
 #include<thread>
 #include"utility.hpp"
@@ -14,14 +17,18 @@ namespace lcz
 {
     struct Logmsg
     {
-        time_t _time; // 时间
-        lcz::LogLevel::value _level; // 日志等级
+        time_t _time{0}; // 时间
+        lcz::LogLevel::value _level{LogLevel::value::UNKNOW}; // 日志等级
         std::string _file; // 文件名
-        size_t _line; // 行号
-        std::thread::id _tid; // 线程id
+        size_t _line{0}; // 行号
+        std::thread::id _tid{}; // 线程id
         std::string _logger; //日志器名称
-        std::string _payload; // 日志内容   
-        Logmsg(){}
+        std::string _payload; // 日志内容
+        Logmsg() = default;
+        Logmsg(const Logmsg &) = default;
+        Logmsg &operator=(const Logmsg &) = default;
+        Logmsg(Logmsg &&) noexcept = default;
+        Logmsg &operator=(Logmsg &&) noexcept = default;
         Logmsg(lcz::LogLevel::value level,
             std::string_view file,
             size_t line,

@@ -8,6 +8,7 @@
 - 同步/异步日志器（默认根日志器为异步、INFO 级别、输出到 stdout）
 - 控制台、固定文件、按大小滚动、按时间滚动 sink
 - 自定义格式串（`%d` `%T` `%t` `%p` `%c` `%f` `%l` `%m` `%n`）
+- 类型化 `{fmt}` 日志接口（`logger->log(level, "user={} cost={}", user, cost)`），格式串编译期检查，级别过滤通过后才编码/格式化
 - `LCZ_DEBUG/INFO/WARN/ERROR/FATAL` 在宏调用点判断级别，关闭级别不求值参数、不分配 `std::string`
 - 线程安全，异步日志器使用 `std::jthread` 和双缓冲
 - 回调与 sink I/O 在生产者互斥锁外执行；缓冲区有硬容量上限，`push` 返回明确状态
@@ -16,6 +17,10 @@
 
 - C++20 编译器
 - Threads
+- {fmt}：优先 `find_package(fmt CONFIG QUIET)` 使用已有安装；未找到时通过
+  FetchContent 拉取固定版本 12.2.0（带 SHA256 校验）并以
+  `fmt::fmt-header-only` 参与构建。安装后的 `lcz_log_systemConfig.cmake` 会
+  对消费方执行 `find_dependency(fmt CONFIG)`。
 
 ## 使用
 
@@ -42,9 +47,19 @@ int main() {
     lcz::getrootLogger()->setLevel(lcz::LogLevel::value::DEBUG);
     LCZ_INFO("service started, port=%d", 8080);
     LCZ_DEBUG("debug detail: %.2f", 3.14);
+
+    // 类型化 fmt 接口：格式串编译期校验，输出格式与旧接口一致
+    std::string user = "alice";
+    double cost = 12.5;
+    lcz::getrootLogger()->log(lcz::LogLevel::Info, "user={} cost={}", user, cost);
     return 0;
 }
 ```
+
+旧有的 `LCZ_*` 宏与 `logger->Debug/Info/Warn/Error/Fatal(file, line, fmt, ...)`
+保持 printf 风格（`%d`/`%s` 等）兼容；类型化接口使用 `{}` 占位符，参数在
+级别过滤通过后才拷贝/移动进内部拥有式编码边界并格式化。运行期格式串不匹配
+（例如 `fmt::runtime(...)` 传入非法格式）不会抛异常，也不会提交该条日志。
 
 自定义日志器示例：
 
@@ -84,6 +99,10 @@ cmake -S . -B build -DLCZ_LOG_SYSTEM_BUILD_TESTS=ON
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
+
+若本机已有 fmt 安装可显式指定：`-DCMAKE_PREFIX_PATH=/path/to/fmt/prefix`；
+未找到时构建会尝试联网获取固定版本源码。离线环境也可通过
+`-DFETCHCONTENT_SOURCE_DIR_FMT=/path/to/fmt-12.2.0` 指向本地源码目录。
 
 安装：
 

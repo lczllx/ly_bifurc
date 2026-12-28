@@ -166,3 +166,21 @@ TEST(LogMacro, OffLevelDoesNotAllocate)
     EXPECT_EQ(0, evaluated);
     EXPECT_EQ(0u, g_allocation_count.load());
 }
+
+TEST(LogMacro, OffLevelTypedLogDoesNotAllocate)
+{
+    RootLevelGuard guard(lcz::LogLevel::value::OFF);
+    auto *logger = lcz::getrootLogger().get();
+    std::string long_arg = "argument string longer than small string optimization";
+    g_allocation_count.store(0);
+    g_count_allocations = true;
+    for (int i = 0; i < 100; ++i)
+    {
+        logger->log(lcz::LogLevel::Info,
+                    "long filtered format string with arg={} and index={}",
+                    long_arg, i);
+    }
+    g_count_allocations = false;
+
+    EXPECT_EQ(0u, g_allocation_count.load());
+}
