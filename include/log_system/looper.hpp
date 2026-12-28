@@ -5,6 +5,10 @@
 3.条件变量
 4.回调函数 针对缓冲区中数据的处理接口-外界传入一个函数，告诉异步工作器如何处理
 
+生命周期：
+- Running: push 可接收消息
+- Stopping: 停止接收新消息；消费者继续排空已接收数据
+- Stopped: 消费者已退出，所有已接收数据均已交给回调
 */
 #pragma once
 #include<functional>
@@ -13,108 +17,165 @@
 #include<mutex>
 #include<atomic>
 #include<thread>
-#include <stop_token>
 #include "buffer.hpp"
-#include "Logger.hpp"
 
 namespace lcz
 {
      enum class AsyncType//异步工作类型
     {
-      ASYNC_SAFE,//安全状态，缓冲区满了就阻塞，避免资源耗尽
-      ASYNC_UNSAFE//不考虑资源耗尽问题，无限扩容（常用于测试）
+      ASYNC_SAFE,//安全状态，缓冲区达到硬容量上限时阻塞生产者，避免资源耗尽
+      ASYNC_UNSAFE//非阻塞，缓冲区达到硬容量上限时直接拒绝
     };
+
+    enum class PushResult
+    {
+        Accepted,
+        Stopped,
+        MessageTooLarge,
+        BufferFull,
+        InvalidArgument
+    };
+
     using Functor = std::function<void (Buffer &)>;//无返回值，传入buffer引用对象
-   
+
     class AsyncLooper
     {
         public:
         using ptr = std::shared_ptr<AsyncLooper>;
-        AsyncLooper(const Functor &func,AsyncType type=lcz::AsyncType::ASYNC_SAFE):_callback(func),_looper_type(type),_thread(std::jthread([this](std::stop_token st){ threadentry(st); })){};
-        ~AsyncLooper(){stop();}
-        void push(std::string_view data,size_t len)
+
+        AsyncLooper(const Functor &func,
+                    AsyncType type = lcz::AsyncType::ASYNC_SAFE,
+                    size_t max_buffer_size = MAX_BUFFER_SIZE)
+            : _callback(func),
+              _looper_type(type),
+              _pro_buf(max_buffer_size),
+              _con_buf(max_buffer_size),
+              _state(LifecycleState::Running),
+              _thread([this]() { threadentry(); })
+        {}
+
+        ~AsyncLooper() { stop(); }
+
+        // Push 返回值与停止状态在同一把锁下线性化；返回 Accepted 的消息一定会被回调消费。
+        PushResult push(std::string_view data, size_t len)
         {
             std::unique_lock<std::mutex> lock(_mutex);
-           //看是否可以向缓冲区加入数据集
-           if(_looper_type==AsyncType::ASYNC_SAFE)
-            _cond_pro.wait(lock,[&](){return _thread.get_stop_token().stop_requested() || len<=_pro_buf.abletowritelen();});
-           //将数据放进生产缓冲区
-            _pro_buf.push(data.data(),len);
-           //唤醒消费线程对缓冲区数据进行处理
-            _cond_con.notify_one();
 
+            if (_state != LifecycleState::Running)
+            {
+                return PushResult::Stopped;
+            }
+            if (len > data.size())
+            {
+                return PushResult::InvalidArgument;
+            }
+            if (len == 0)
+            {
+                return PushResult::Accepted;
+            }
+            if (len > _pro_buf.max_capacity())
+            {
+                return PushResult::MessageTooLarge;
+            }
+
+            if (_looper_type == AsyncType::ASYNC_SAFE)
+            {
+                // 唤醒后必须重新检查状态：停止时不能在已停止的 looper 上继续入队。
+                _cond_pro.wait(lock, [this, len]() {
+                    return _state != LifecycleState::Running || _pro_buf.can_append(len);
+                });
+                if (_state != LifecycleState::Running)
+                {
+                    return PushResult::Stopped;
+                }
+            }
+            else if (!_pro_buf.can_append(len))
+            {
+                return PushResult::BufferFull;
+            }
+
+            BufferPushResult result = _pro_buf.push(data, len);
+            if (result == BufferPushResult::MessageTooLarge)
+            {
+                return PushResult::MessageTooLarge;
+            }
+            if (result != BufferPushResult::Accepted)
+            {
+                return PushResult::InvalidArgument;
+            }
+            _cond_con.notify_one();
+            return PushResult::Accepted;
         }
+
+        PushResult push(std::string_view data)
+        {
+            return push(data, data.size());
+        }
+
+        // 幂等：并发/重复调用会等待同一次停止完成；返回时消费者已排空所有已接收消息。
         void stop()
         {
-             _thread.request_stop();
-            _cond_con.notify_all();//唤醒所有工作线程
-            _cond_pro.notify_all();
-            if (_thread.joinable()) {
-                _thread.join();
-            }
-        //     // 再次检查并处理可能剩余的数据（双重保障）
-        //   std::lock_guard<std::mutex> lock(_mutex);
-        //   if (!_pro_buf.empty()) {
-        //       std::cout << "处理停止后剩余的 " << _pro_buf.abletoreadlen() 
-        //                 << " 字节数据" << std::endl;
-        //       _callback(_pro_buf);
-        //       _pro_buf.reset();
-        //   }
-        }
-       private:
-       //线程入口函数 对消费缓冲区中的数据进行处理，处理后，初始化缓冲区，交换缓冲区
-       void threadentry(std::stop_token st)
-       {
-        // time_t last_sync_time = time(nullptr);
-        // const time_t sync_interval = 1; // 每秒同步一次
-           while (true) 
-           {
-                //  Buffer local_buf; 
-                //为互斥锁添加生命周期      
+            std::call_once(_stop_once, [this]() {
                 {
-                    //判断生产缓冲区有没有数据，有就交换，没有则阻塞
                     std::unique_lock<std::mutex> lock(_mutex);
-                    //退出标志被设置且生产缓冲区中没有数据再退出
-                    if (st.stop_requested() && _pro_buf.empty()) break;
-
-                    _cond_con.wait(lock, [&](){ return st.stop_requested() || !_pro_buf.empty(); });
-                                        
-                    _pro_buf.swap(_con_buf);
-                    
-                    //唤醒生产者，是安全状态时才唤醒
-                    if (_looper_type == AsyncType::ASYNC_SAFE) 
+                    if (_state == LifecycleState::Running)
                     {
-                        _cond_pro.notify_all();
+                        _state = LifecycleState::Stopping;
                     }
-                    //被唤醒后对数据进行处理
-                    _callback(_con_buf);
+                    _cond_pro.notify_all();
+                    _cond_con.notify_all();
+                }
+                _thread.request_stop();
+                if (_thread.joinable())
+                {
+                    _thread.join();
+                }
+                std::unique_lock<std::mutex> lock(_mutex);
+                _state = LifecycleState::Stopped;
+            });
+        }
 
-                    // // 检查是否需要同步
-                    // time_t now = time(nullptr);
-                    // if (now - last_sync_time >= sync_interval) {
-                    //     // 调用所有sink的同步方法
-                    //     sync_all_sinks();
-                    //     last_sync_time = now;
-                    // }
+       private:
+        enum class LifecycleState
+        {
+            Running,
+            Stopping,
+            Stopped
+        };
 
-                    //初始化缓冲区
-                    _con_buf.reset();
-                }        
-                // if (!local_buf.empty()) 
-                // {
-                //     _callback(_con_buf);
-                // }
+       // 消费线程：只在互斥锁内等待与交换缓冲区，回调与 Sink I/O 在锁外执行。
+       void threadentry()
+       {
+           for (;;)
+           {
+               {
+                   std::unique_lock<std::mutex> lock(_mutex);
+                   _cond_con.wait(lock, [this]() {
+                       return _state != LifecycleState::Running || !_pro_buf.empty();
+                   });
 
-                
-            }
-            
-            // // 确保处理所有剩余数据
-            // std::lock_guard<std::mutex> lock(_mutex);
-            // if (!_pro_buf.empty()) {
-            //     _callback(_pro_buf);
-            //     _pro_buf.reset();
-            // }
-    
+                   if (_pro_buf.empty())
+                   {
+                       if (_state != LifecycleState::Running)
+                       {
+                           break;
+                       }
+                       continue;
+                   }
+
+                   // 交换后：_pro_buf 是空闲缓冲（已 reset），_con_buf 是本批数据。
+                   // 消费者独占 _con_buf，生产者在锁内独占 _pro_buf。
+                   _pro_buf.swap(_con_buf);
+
+                   // 生产者现在可以使用交换后得到的空闲缓冲区。
+                   _cond_pro.notify_all();
+               }
+
+               _callback(_con_buf);
+
+               // 回调完成后再清空；下一次交换在锁内发生，保证该缓冲不会被生产者提前复用。
+               _con_buf.reset();
+           }
        }
        private:
        Functor _callback;//具体对缓冲区数据进行处理的回调函数，由异步工作器使用者传入
@@ -127,6 +188,8 @@ namespace lcz
         std::mutex _mutex;//互斥锁
         std::condition_variable _cond_pro;//生产者等待队列条件变量
         std::condition_variable _cond_con;//消费者等待队列条件变量
+        LifecycleState _state;//生命周期状态，由 _mutex 保护
+        std::once_flag _stop_once;
         std::jthread _thread;//异步工作器对应的工作线程
     };
 }

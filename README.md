@@ -10,6 +10,7 @@
 - 自定义格式串（`%d` `%T` `%t` `%p` `%c` `%f` `%l` `%m` `%n`）
 - `LCZ_DEBUG/INFO/WARN/ERROR/FATAL` 在宏调用点判断级别，关闭级别不求值参数、不分配 `std::string`
 - 线程安全，异步日志器使用 `std::jthread` 和双缓冲
+- 回调与 sink I/O 在生产者互斥锁外执行；缓冲区有硬容量上限，`push` 返回明确状态
 
 ## 依赖
 
@@ -57,6 +58,22 @@ auto logger = builder->build();
 lcz::LoggerManager::getInstance().initRootLogger(logger);
 LCZ_WARN("custom logger ready");
 ```
+
+## 生命周期与容量语义
+
+- `AsyncLooper::stop()` 幂等且会等待：并发或重复调用共享同一次停止过程，返回时
+  工作线程已退出，所有 `push` 返回 `Accepted` 的消息都已交给回调处理；析构函数
+  等价于调用 `stop()`。
+- `AsyncLooper::push` 返回 `PushResult`：`Accepted`、`Stopped`（已停止或停止中）、
+  `MessageTooLarge`（超过缓冲区硬上限，不截断、不部分写入）、`BufferFull`
+  （仅 `ASYNC_UNSAFE` 满时返回，不阻塞）、`InvalidArgument`（`len > data.size()`）。
+  `ASYNC_SAFE` 在缓冲区满时阻塞生产者，直到可写或进入停止状态（此时返回 `Stopped`）。
+- 单个 `Buffer` 的硬容量上限为 `MAX_BUFFER_SIZE`（4 MiB）；每个 `AsyncLooper`
+  有生产/消费两个缓冲区，默认最多等待处理 8 MiB 缓冲数据（不含格式化与 sink
+  内部的内存分配）。`Buffer` 的容量计算与 `can_append` 均做溢出保护。
+- `AsyncLooper` 的回调在锁外执行；`LoggerManager::rootLogger()` 与
+  `getrootLogger()` 返回 `Logger::ptr` 快照，日志宏每次调用只取一次根日志器快照，
+  因此并发替换根日志器时不会出现 `shouldLog` 与实际写入落到不同实例的情况。
 
 ## 构建与测试
 

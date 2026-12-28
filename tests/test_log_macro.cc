@@ -23,8 +23,8 @@
 #include "log_system/lcz_log.h"
 
 static_assert(std::is_same<decltype(lcz::getrootLogger()),
-                            const lcz::Logger::ptr &>::value,
-              "getrootLogger() must return const ref to avoid shared_ptr refcount RMW");
+                            lcz::Logger::ptr>::value,
+              "getrootLogger() must return a Logger::ptr snapshot by value");
 
 namespace {
 

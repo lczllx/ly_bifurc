@@ -809,13 +809,11 @@ public:
 class LoggerManager
 {
 public:
+    // 替换根日志器：与 initRootLogger 共用同一套加锁更新逻辑，
+    // 保证 _root_logger 与按名称索引的注册表始终指向同一个实例。
     void replaceRootLogger(Logger::ptr newRootLogger)
     {
-        if (!newRootLogger) return;
-        std::unique_lock<std::mutex> lock(_mutex);
-        _loggers.erase(_root_logger->getLogger());
-        _root_logger = newRootLogger;
-        _loggers.emplace(newRootLogger->getLogger(), newRootLogger);
+        initRootLogger(std::move(newRootLogger));
     }
 
     static LoggerManager& getInstance()
@@ -824,12 +822,13 @@ public:
         return eton;
     }
 
-    void addLogger(Logger::ptr& logger)
+    // 原子地完成“按名判重 + 插入”，并发注册同名日志器时保留先到者。
+    void addLogger(const Logger::ptr& logger)
     {
         if (!logger) return;
-        if (hasLogger(logger->getLogger())) return;
         std::unique_lock<std::mutex> lock(_mutex);
-        _loggers.insert(std::make_pair(logger->getLogger(), logger));
+        const std::string name = logger->getLogger();
+        _loggers.emplace(name, logger);
     }
 
     bool hasLogger(const std::string& name)
@@ -847,11 +846,10 @@ public:
         return nullptr;
     }
 
-    // 返回引用来避免每次取日志器都拷贝一次 shared_ptr：那份拷贝是原子 RMW，
-    // 热路径上既贵，又会在调用它的两个线程之间造出伪 happens-before，掩盖真实竞态。
-    // 根日志器只在单例构造时创建，运行期不替换（replaceRootLogger 无调用方）。
-    const Logger::ptr &rootLogger() const
+    // 返回快照：调用方拿到的是独立的 shared_ptr，不会与并发替换根日志器竞争。
+    Logger::ptr rootLogger() const
     {
+        std::unique_lock<std::mutex> lock(_mutex);
         return _root_logger;
     }
 
@@ -859,11 +857,16 @@ public:
     {
         if (!logger) return;
         std::unique_lock<std::mutex> lock(_mutex);
+        const std::string newName = logger->getLogger();
         if (_root_logger) {
-            _loggers.erase(_root_logger->getLogger());
+            const std::string oldName = _root_logger->getLogger();
+            auto it = _loggers.find(oldName);
+            if (it != _loggers.end() && it->second == _root_logger) {
+                _loggers.erase(it);
+            }
         }
         _root_logger = logger;
-        _loggers[_root_logger->getLogger()] = _root_logger;
+        _loggers[newName] = logger; // 同名时覆盖，保证根日志器与名称映射一致
     }
 
     // 新增：按名设置日志级别（运行时）
