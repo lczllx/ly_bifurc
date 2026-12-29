@@ -59,6 +59,7 @@ namespace lcz
             ensure_capacity(needed);
             std::copy_n(data.data(), len, _buf.data() + _write_pos);
             _write_pos = needed;
+            _record_sizes.push_back(len);
             return BufferPushResult::Accepted;
         }
 
@@ -114,6 +115,47 @@ namespace lcz
         {
             assert(len <= abletoreadlen());
             _read_pos += len;
+
+            // 同步裁剪已读记录边界；若从一条记录中间消费，则保留该记录剩余长度。
+            size_t remaining = len;
+            while (remaining > 0 && _record_head < _record_sizes.size())
+            {
+                size_t &front = _record_sizes[_record_head];
+                if (remaining >= front)
+                {
+                    remaining -= front;
+                    ++_record_head;
+                }
+                else
+                {
+                    front -= remaining;
+                    remaining = 0;
+                }
+            }
+            if (_record_head == _record_sizes.size())
+            {
+                _record_sizes.clear();
+                _record_head = 0;
+            }
+        }
+
+        // 当前可读区域内的记录条数（每次成功 push 的非空记录为一条）。
+        size_t record_count() const
+        {
+            return _record_sizes.size() - _record_head;
+        }
+
+        // 依次访问当前可读区域内的每条记录。记录按 push 顺序排列且互不重叠。
+        template <typename Fn>
+        void for_each_record(Fn &&fn) const
+        {
+            size_t offset = 0;
+            for (size_t i = _record_head; i < _record_sizes.size(); ++i)
+            {
+                const size_t len = _record_sizes[i];
+                fn(std::string_view(_buf.data() + _read_pos + offset, len));
+                offset += len;
+            }
         }
 
         // 返回移动读写位置
@@ -134,6 +176,8 @@ namespace lcz
         {
             _write_pos = 0;
             _read_pos = 0;
+            _record_sizes.clear();
+            _record_head = 0;
         }
 
         // 交换缓冲区
@@ -143,6 +187,8 @@ namespace lcz
             std::swap(_read_pos, buf._read_pos);
             std::swap(_write_pos, buf._write_pos);
             std::swap(_max_capacity, buf._max_capacity);
+            _record_sizes.swap(buf._record_sizes);
+            std::swap(_record_head, buf._record_head);
         }
 
         bool empty() const
@@ -187,5 +233,7 @@ namespace lcz
         size_t _write_pos; // 当前可读写位置
         size_t _read_pos;  // 当前可读位置
         size_t _max_capacity; // 硬容量上限（字节）
+        std::vector<size_t> _record_sizes; // 未读记录的长度，按 push 顺序
+        size_t _record_head{0}; // _record_sizes 中第一条未读记录的下标
     };
 }

@@ -37,12 +37,13 @@ using namespace std::chrono_literals;
 
 class CaptureSink : public lcz::LogSink {
 public:
-    void log(std::string_view data, size_t len) override
+    lcz::SinkResult log(std::string_view data, size_t len) override
     {
         std::lock_guard<std::mutex> lock(_mtx);
         if (len > 0)
             _data.append(data.data(), len);
         _calls.fetch_add(1, std::memory_order_relaxed);
+        return {};
     }
 
     std::string output() const
@@ -136,13 +137,14 @@ class GatedSink : public lcz::LogSink {
 public:
     explicit GatedSink(CallbackGate &gate) : _gate(gate) {}
 
-    void log(std::string_view data, size_t len) override
+    lcz::SinkResult log(std::string_view data, size_t len) override
     {
         if (!_once.exchange(true))
             _gate.arrive_and_wait();
         std::lock_guard<std::mutex> lock(_mtx);
         if (len > 0)
             _out.append(data.data(), len);
+        return {};
     }
 
     std::string output() const

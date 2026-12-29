@@ -122,13 +122,14 @@ class GatedSink : public lcz::LogSink {
 public:
     explicit GatedSink(CallbackGate &gate) : _gate(gate) {}
 
-    void log(std::string_view data, size_t len) override
+    lcz::SinkResult log(std::string_view data, size_t len) override
     {
         if (!_once.exchange(true))
             _gate.arrive_and_wait();
         std::lock_guard<std::mutex> lock(_mtx);
         if (len > 0)
             _out.append(data.data(), len);
+        return {};
     }
 
     std::string output() const
@@ -451,4 +452,91 @@ TEST(AsyncLooperTest, UnsafeLooperReturnsBufferFullAtHardCapacity)
 
     std::lock_guard<std::mutex> lock(out_mtx);
     EXPECT_EQ("AAAABBBBBBBB", output);
+}
+
+// -----------------------------------------------------------------------------
+// §6 Drain 与 Push/Stop 的并发契约
+// -----------------------------------------------------------------------------
+
+TEST(AsyncLooperTest, DrainWaitsForAcceptedMessagesWhileStopRunsConcurrently)
+{
+    CallbackGate gate;
+    std::atomic<bool> gate_once{false};
+    std::mutex out_mtx;
+    std::string output;
+    AsyncLooper looper([&](Buffer &buf) {
+        if (!gate_once.exchange(true))
+            gate.arrive_and_wait();
+        append_buffer(buf, out_mtx, output);
+    });
+
+    EXPECT_EQ(PushResult::Accepted, looper.push("first"));
+    ASSERT_TRUE(gate.wait_arrived(5000ms));
+    EXPECT_EQ(PushResult::Accepted, looper.push("second"));
+
+    std::atomic<bool> drain_returned{false};
+    std::atomic<bool> stop_returned{false};
+    std::thread drainer([&]() {
+        looper.drain();
+        drain_returned.store(true, std::memory_order_release);
+    });
+    std::thread stopper([&]() {
+        looper.stop();
+        stop_returned.store(true, std::memory_order_release);
+    });
+
+    std::this_thread::sleep_for(100ms);
+    EXPECT_FALSE(drain_returned.load(std::memory_order_acquire));
+    EXPECT_FALSE(stop_returned.load(std::memory_order_acquire));
+
+    gate.release();
+    drainer.join();
+    stopper.join();
+
+    EXPECT_TRUE(drain_returned.load(std::memory_order_acquire));
+    EXPECT_TRUE(stop_returned.load(std::memory_order_acquire));
+    std::lock_guard<std::mutex> lock(out_mtx);
+    EXPECT_EQ("firstsecond", output);
+}
+
+TEST(AsyncLooperTest, DrainDoesNotWaitForMessagesAcceptedAfterCall)
+{
+    CallbackGate first_gate;
+    CallbackGate second_gate;
+    std::atomic<int> calls{0};
+    std::mutex out_mtx;
+    std::string output;
+    AsyncLooper looper([&](Buffer &buf) {
+        const int call = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (call == 1)
+            first_gate.arrive_and_wait();
+        else if (call == 2)
+            second_gate.arrive_and_wait();
+        append_buffer(buf, out_mtx, output);
+    });
+
+    EXPECT_EQ(PushResult::Accepted, looper.push("a"));
+    ASSERT_TRUE(first_gate.wait_arrived(5000ms));
+
+    std::atomic<bool> drain_returned{false};
+    std::thread drainer([&]() {
+        looper.drain();
+        drain_returned.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(50ms);
+    EXPECT_FALSE(drain_returned.load(std::memory_order_acquire));
+
+    // 在 drain 调用之后被接受的记录不属于本次 drain 边界
+    EXPECT_EQ(PushResult::Accepted, looper.push("b"));
+    first_gate.release();
+
+    for (int i = 0; i < 200 && !drain_returned.load(std::memory_order_acquire); ++i)
+        std::this_thread::sleep_for(10ms);
+    EXPECT_TRUE(drain_returned.load(std::memory_order_acquire));
+
+    second_gate.release();
+    drainer.join();
+    looper.stop();
+    std::lock_guard<std::mutex> lock(out_mtx);
+    EXPECT_EQ("ab", output);
 }

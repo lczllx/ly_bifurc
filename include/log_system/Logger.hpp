@@ -534,13 +534,34 @@ class Logger
 {
 public:
     using ptr = std::shared_ptr<Logger>;
+    // Sink 错误上报回调：operation 为 "log" 或 "flush"；默认直接写 stderr，不经过日志器，
+    // 避免失败 Sink 递归输出。回调在队列锁与 Sink I/O 锁之外调用，可能被多个线程并发调用。
+    using ErrorHandler = std::function<void(std::string_view operation, const SinkResult& result)>;
 
     Logger(std::string logger_name, Formatter::ptr formatter, LogLevel::value level, const std::vector<LogSink::ptr>& logsink)
         : _logger_name(std::move(logger_name)), _formatter(formatter), _limit_level(level), _logsink(logsink)
     {}
 
+    virtual ~Logger() = default;
+
     std::vector<LogSink::ptr> getSinks() const {
         return _logsink;
+    }
+
+    // 设置 Sink 错误回调；传空回调恢复默认 stderr 输出。可在运行时调用（线程安全）。
+    void setErrorHandler(ErrorHandler handler)
+    {
+        std::lock_guard<std::mutex> lock(_error_mtx);
+        _error_handler = std::move(handler);
+    }
+
+    // 刷新日志器：先排空队列中在调用边界前已接受的记录（AsyncLogger 的 Drain），
+    // 再刷新各 Sink（Flush）。返回第一个刷新失败；所有失败都会按错误策略上报。
+    // 普通 flush 只保证到达 Sink 输出目标，不承诺 fsync 或崩溃持久性。
+    SinkResult flush()
+    {
+        drainQueueForFlush();
+        return flushSinks();
     }
 
     std::string getLogger() const { 
@@ -620,13 +641,170 @@ public:
     }
 
 protected:
-    mutable std::mutex _mtx;                  // 互斥锁，保证线程安全
+    mutable std::mutex _mtx;                  // 名称/元数据互斥锁，不覆盖 Sink I/O
+    mutable std::mutex _sink_mtx;             // 串行化同一 Logger 的 Sink log/flush I/O
+    mutable std::mutex _error_mtx;            // 保护错误回调快照
+    ErrorHandler _error_handler;              // Sink 错误回调（可空，默认写 stderr）
     std::string _logger_name;                 // 日志器名称
     Formatter::ptr _formatter;                // 格式化模块智能指针
     std::atomic<LogLevel::value> _limit_level;// 原子操作的日志级别限制
     std::vector<LogSink::ptr> _logsink;       // 日志落地器智能指针数组
 
     virtual void log(std::span<const char> data) = 0;
+
+    // 异步日志器在刷新 Sink 前排空队列；同步日志器没有队列，默认空操作。
+    virtual void drainQueueForFlush() {}
+
+    static std::string_view asRecordView(std::span<const char> data)
+    {
+        return data.empty() ? std::string_view{} : std::string_view(data.data(), data.size());
+    }
+
+    void writeToSinks(std::string_view record)
+    {
+        if (_logsink.empty())
+        {
+            return;
+        }
+
+        std::vector<std::pair<std::string, SinkResult>> failures;
+        {
+            std::lock_guard<std::mutex> lock(_sink_mtx);
+            for (auto& sink : _logsink)
+            {
+                if (!sink)
+                {
+                    continue;
+                }
+                SinkResult result;
+                try
+                {
+                    result = sink->log(record.data(), record.size());
+                }
+                catch (const std::exception& e)
+                {
+                    result = SinkResult::failure(
+                        SinkErrorCode::Exception,
+                        std::string("sink log threw an exception: ") + e.what());
+                }
+                catch (...)
+                {
+                    result = SinkResult::failure(
+                        SinkErrorCode::Exception,
+                        "sink log threw an unknown exception");
+                }
+                if (!result.ok())
+                {
+                    failures.emplace_back("log", std::move(result));
+                }
+            }
+        }
+
+        // 错误上报放在 Sink 锁外，避免回调里再次访问日志器时死锁。
+        for (auto& failure : failures)
+        {
+            reportSinkError(failure.first, failure.second);
+        }
+    }
+
+    SinkResult flushSinks()
+    {
+        SinkResult first_failure;
+        std::vector<std::pair<std::string, SinkResult>> failures;
+        {
+            std::lock_guard<std::mutex> lock(_sink_mtx);
+            for (auto& sink : _logsink)
+            {
+                if (!sink)
+                {
+                    continue;
+                }
+                SinkResult result;
+                try
+                {
+                    result = sink->flush();
+                }
+                catch (const std::exception& e)
+                {
+                    result = SinkResult::failure(
+                        SinkErrorCode::Exception,
+                        std::string("sink flush threw an exception: ") + e.what());
+                }
+                catch (...)
+                {
+                    result = SinkResult::failure(
+                        SinkErrorCode::Exception,
+                        "sink flush threw an unknown exception");
+                }
+                if (!result.ok())
+                {
+                    if (first_failure.ok())
+                    {
+                        first_failure = result;
+                    }
+                    failures.emplace_back("flush", std::move(result));
+                }
+            }
+        }
+
+        for (auto& failure : failures)
+        {
+            reportSinkError(failure.first, failure.second);
+        }
+        return first_failure;
+    }
+
+    void reportSinkError(std::string_view operation, const SinkResult& result)
+    {
+        static thread_local bool reporting_error = false;
+        ErrorHandler handler;
+        {
+            std::lock_guard<std::mutex> lock(_error_mtx);
+            handler = _error_handler;
+        }
+        if (!handler || reporting_error)
+        {
+            writeDefaultSinkError(operation, result);
+            return;
+        }
+
+        reporting_error = true;
+        try
+        {
+            handler(operation, result);
+        }
+        catch (const std::exception& e)
+        {
+            reporting_error = false;
+            writeDefaultSinkError(
+                operation,
+                SinkResult::failure(SinkErrorCode::Exception,
+                                    std::string("sink error handler threw: ") + e.what()));
+            return;
+        }
+        catch (...)
+        {
+            reporting_error = false;
+            writeDefaultSinkError(
+                operation,
+                SinkResult::failure(SinkErrorCode::Exception,
+                                    "sink error handler threw an unknown exception"));
+            return;
+        }
+        reporting_error = false;
+    }
+
+    static void writeDefaultSinkError(std::string_view operation, const SinkResult& result)
+    {
+        std::cerr << "[LCZ_LOG] sink " << operation << " failed"
+                  << " code=" << static_cast<int>(result.code)
+                  << " system_error=" << result.system_error;
+        if (!result.message.empty())
+        {
+            std::cerr << " message=" << result.message;
+        }
+        std::cerr << std::endl;
+    }
 
     // 类型化日志的统一前端路径：只有级别过滤通过后才编码/格式化并提交异步队列。
     template <typename... Args>
@@ -705,12 +883,7 @@ public:
 
     virtual void log(std::span<const char> data) override
     {
-        std::unique_lock<std::mutex> lock(_mtx);
-        if (_logsink.empty()) return;
-        for (auto& s : _logsink)
-        {
-            s->log(data.data(), data.size());
-        }
+        writeToSinks(asRecordView(data));
     }
 };
 
@@ -727,6 +900,15 @@ public:
               looper_type))
     {}
 
+    ~AsyncLogger() override
+    {
+        // 成员 _looper 析构也会 stop；这里显式保证消费线程在基类销毁 Sink 前退出。
+        if (_looper)
+        {
+            _looper->stop();
+        }
+    }
+
     using Logger::log;
 
     virtual void log(std::span<const char> data) override
@@ -736,11 +918,28 @@ public:
 
     void reallog(Buffer& buf)
     {
-        if (_logsink.empty()) return;
-        for (auto& s : _logsink)
+        if (_logsink.empty())
         {
-            s->log(buf.begin(), buf.abletoreadlen());
+            return;
         }
+        if (buf.record_count() == 0)
+        {
+            if (buf.abletoreadlen() > 0)
+            {
+                writeToSinks(buf.begin());
+            }
+            return;
+        }
+        // 每条记录独立调用一次 Sink，保证滚动边界与 JSON Lines 的“一条记录一个对象”。
+        buf.for_each_record([this](std::string_view record) {
+            writeToSinks(record);
+        });
+    }
+
+protected:
+    void drainQueueForFlush() override
+    {
+        _looper->drain();
     }
 
 private:
@@ -771,6 +970,7 @@ public:
     void buildloggername(const std::string& loggername) { _logger_name = loggername; }
     void buildloggerlevel(lcz::LogLevel::value level) { _level = level; }
     void buildloggerformatter(const std::string& pattern) { _formatter = std::make_shared<Formatter>(pattern); }
+    void buildloggererrorhandler(Logger::ErrorHandler handler) { _error_handler = std::move(handler); }
 
     template <typename Sinktype, typename... Args>
     void buildloggersink(Args&&... args)
@@ -781,12 +981,21 @@ public:
     virtual Logger::ptr build() = 0;
 
 protected:
+    void applyErrorHandler(const Logger::ptr& logger) const
+    {
+        if (_error_handler)
+        {
+            logger->setErrorHandler(_error_handler);
+        }
+    }
+
     lcz::AsyncType _looper_type;
     LoggerType _logger_type;
     std::string _logger_name;
     lcz::LogLevel::value _level;
     lcz::Formatter::ptr _formatter;
     std::vector<lcz::LogSink::ptr> _sinks;
+    Logger::ErrorHandler _error_handler;
 };
 
 
@@ -803,11 +1012,14 @@ public:
         if (_sinks.empty()) {
             buildloggersink<StdoutSink>();
         }
+        Logger::ptr logger;
         if (_logger_type == LoggerType::LOGGER_SYNC) {
-            return std::make_shared<SyncLogger>(_logger_name, _formatter, _level, _sinks);
+            logger = std::make_shared<SyncLogger>(_logger_name, _formatter, _level, _sinks);
         } else {
-            return std::make_shared<AsyncLogger>(_logger_name, _formatter, _level, _sinks, _looper_type);
+            logger = std::make_shared<AsyncLogger>(_logger_name, _formatter, _level, _sinks, _looper_type);
         }
+        applyErrorHandler(logger);
+        return logger;
     }
 };
 
@@ -938,6 +1150,7 @@ public:
         } else {
             logger = std::make_shared<AsyncLogger>(_logger_name, _formatter, _level, _sinks, _looper_type);
         }
+        applyErrorHandler(logger);
         LoggerManager::getInstance().addLogger(logger);
         return logger;
     }

@@ -103,6 +103,7 @@ namespace lcz
             {
                 return PushResult::InvalidArgument;
             }
+            ++_accepted_seq;
             _cond_con.notify_one();
             return PushResult::Accepted;
         }
@@ -110,6 +111,17 @@ namespace lcz
         PushResult push(std::string_view data)
         {
             return push(data, data.size());
+        }
+
+        // 队列 Drain：等待调用时刻之前所有返回 Accepted 的消息完成回调处理。
+        // 不等待调用之后新 push 的消息，也不代表 Sink 已执行 flush；可与 push()/stop() 并发调用。
+        void drain()
+        {
+            std::unique_lock<std::mutex> lock(_mutex);
+            const size_t boundary = _accepted_seq;
+            _cond_drain.wait(lock, [this, boundary]() {
+                return _delivered_seq >= boundary;
+            });
         }
 
         // 幂等：并发/重复调用会等待同一次停止完成；返回时消费者已排空所有已接收消息。
@@ -124,6 +136,7 @@ namespace lcz
                     }
                     _cond_pro.notify_all();
                     _cond_con.notify_all();
+                    _cond_drain.notify_all();
                 }
                 _thread.request_stop();
                 if (_thread.joinable())
@@ -132,6 +145,7 @@ namespace lcz
                 }
                 std::unique_lock<std::mutex> lock(_mutex);
                 _state = LifecycleState::Stopped;
+                _cond_drain.notify_all();
             });
         }
 
@@ -148,6 +162,7 @@ namespace lcz
        {
            for (;;)
            {
+               size_t batch_end_seq = 0;
                {
                    std::unique_lock<std::mutex> lock(_mutex);
                    _cond_con.wait(lock, [this]() {
@@ -158,6 +173,8 @@ namespace lcz
                    {
                        if (_state != LifecycleState::Running)
                        {
+                           _delivered_seq = _accepted_seq;
+                           _cond_drain.notify_all();
                            break;
                        }
                        continue;
@@ -166,6 +183,7 @@ namespace lcz
                    // 交换后：_pro_buf 是空闲缓冲（已 reset），_con_buf 是本批数据。
                    // 消费者独占 _con_buf，生产者在锁内独占 _pro_buf。
                    _pro_buf.swap(_con_buf);
+                   batch_end_seq = _accepted_seq;
 
                    // 生产者现在可以使用交换后得到的空闲缓冲区。
                    _cond_pro.notify_all();
@@ -175,6 +193,14 @@ namespace lcz
 
                // 回调完成后再清空；下一次交换在锁内发生，保证该缓冲不会被生产者提前复用。
                _con_buf.reset();
+               {
+                   std::unique_lock<std::mutex> lock(_mutex);
+                   if (batch_end_seq > _delivered_seq)
+                   {
+                       _delivered_seq = batch_end_seq;
+                   }
+                   _cond_drain.notify_all();
+               }
            }
        }
        private:
@@ -188,7 +214,10 @@ namespace lcz
         std::mutex _mutex;//互斥锁
         std::condition_variable _cond_pro;//生产者等待队列条件变量
         std::condition_variable _cond_con;//消费者等待队列条件变量
+        std::condition_variable _cond_drain;//队列 Drain 等待条件变量
         LifecycleState _state;//生命周期状态，由 _mutex 保护
+        size_t _accepted_seq{0}; // 已接受消息序号（_mutex 保护）
+        size_t _delivered_seq{0}; // 已完成回调消息序号（_mutex 保护）
         std::once_flag _stop_once;
         std::jthread _thread;//异步工作器对应的工作线程
     };

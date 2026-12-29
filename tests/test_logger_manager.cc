@@ -26,12 +26,13 @@ namespace {
 
 class CaptureSink : public lcz::LogSink {
 public:
-    void log(std::string_view data, size_t len) override
+    lcz::SinkResult log(std::string_view data, size_t len) override
     {
         std::lock_guard<std::mutex> lock(_mtx);
         if (len > 0)
             _data.append(data.data(), len);
         _calls.fetch_add(1, std::memory_order_relaxed);
+        return {};
     }
 
     size_t calls() const { return _calls.load(std::memory_order_relaxed); }

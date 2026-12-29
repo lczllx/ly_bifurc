@@ -51,6 +51,38 @@ if(NOT TARGET fmt::fmt-header-only)
     message(FATAL_ERROR "fmt::fmt-header-only target is required (install {fmt} or allow FetchContent)")
 endif()
 
+# JsonCpp: JSON Lines Sink 使用正式 JSON 库，优先使用已有安装，缺失时回退固定版本源码。
+if(NOT TARGET JsonCpp::JsonCpp)
+    find_package(jsoncpp CONFIG QUIET)
+endif()
+if(NOT TARGET JsonCpp::JsonCpp)
+    include(FetchContent)
+    set(JSONCPP_WITH_TESTS OFF CACHE BOOL "" FORCE)
+    set(JSONCPP_WITH_POST_BUILD_UNITTEST OFF CACHE BOOL "" FORCE)
+    set(JSONCPP_WITH_EXAMPLE OFF CACHE BOOL "" FORCE)
+    set(JSONCPP_WITH_PKGCONFIG_SUPPORT OFF CACHE BOOL "" FORCE)
+    set(JSONCPP_WITH_CMAKE_PACKAGE OFF CACHE BOOL "" FORCE)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
+    set(BUILD_OBJECT_LIBS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(jsoncpp
+        URL https://github.com/open-source-parsers/jsoncpp/archive/refs/tags/1.9.6.tar.gz
+        URL_HASH SHA256=f93b6dd7ce796b13d02c108bc9f79812245a82e577581c4c9aabe57075c90ea2
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(jsoncpp)
+    if(NOT TARGET JsonCpp::JsonCpp)
+        if(TARGET jsoncpp_static)
+            add_library(JsonCpp::JsonCpp ALIAS jsoncpp_static)
+        elseif(TARGET jsoncpp_lib)
+            add_library(JsonCpp::JsonCpp ALIAS jsoncpp_lib)
+        endif()
+    endif()
+endif()
+if(NOT TARGET JsonCpp::JsonCpp)
+    message(FATAL_ERROR "JsonCpp::JsonCpp target is required (install jsoncpp or allow FetchContent)")
+endif()
+
 # 头文件库：头文件使用 C++20（string_view / span / jthread）。
 add_library(lcz_log_system INTERFACE)
 add_library(lcz::log_system ALIAS lcz_log_system)
@@ -68,6 +100,7 @@ target_compile_features(lcz_log_system INTERFACE cxx_std_20)
 target_link_libraries(lcz_log_system INTERFACE
     Threads::Threads
     $<BUILD_INTERFACE:fmt::fmt-header-only>
+    $<BUILD_INTERFACE:JsonCpp::JsonCpp>
 )
 
 if(LCZ_LOG_SYSTEM_TOP_LEVEL)
