@@ -211,6 +211,16 @@ ctest --test-dir build --output-on-failure
 JsonCpp 同理，可用 `-DFETCHCONTENT_SOURCE_DIR_JSONCPP=/path/to/jsoncpp-1.9.6`
 指向本地源码目录。
 
+可选构建队列基准对比（不进入公开 API，说明见 `benchmarks/README.md`）：
+
+```bash
+cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release \
+  -DLCZ_LOG_SYSTEM_BUILD_TESTS=OFF \
+  -DLCZ_LOG_SYSTEM_BUILD_BENCHMARKS=ON
+cmake --build build-bench --target lcz_bench_queue -j
+./build-bench/bin/lcz_bench_queue --design baseline
+```
+
 安装：
 
 ```bash
@@ -222,5 +232,6 @@ cmake --install build --prefix /usr/local
 ```
 include/log_system/   # 公开头文件
 tests/                # 单元测试
+benchmarks/           # 队列对比基准（含隔离的 SPSC 实验原型）
 cmake/                # CMake 包配置模板
 ```

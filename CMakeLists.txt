@@ -12,6 +12,7 @@ if(LCZ_LOG_SYSTEM_TOP_LEVEL)
     project(lcz_log_system VERSION 1.0.0 LANGUAGES CXX)
 
     option(LCZ_LOG_SYSTEM_BUILD_TESTS "Build unit tests (requires GoogleTest)" OFF)
+    option(LCZ_LOG_SYSTEM_BUILD_BENCHMARKS "Build queue benchmarks" OFF)
 
     set(CMAKE_CXX_STANDARD 20)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -109,6 +110,10 @@ if(LCZ_LOG_SYSTEM_TOP_LEVEL)
     if(LCZ_LOG_SYSTEM_BUILD_TESTS)
         enable_testing()
         add_subdirectory(tests)
+    endif()
+
+    if(LCZ_LOG_SYSTEM_BUILD_BENCHMARKS)
+        add_subdirectory(benchmarks)
     endif()
 
     include(GNUInstallDirs)

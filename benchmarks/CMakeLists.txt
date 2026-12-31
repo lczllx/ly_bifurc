@@ -1,0 +1,2 @@
+add_executable(lcz_bench_queue bench_queue.cc)
+target_link_libraries(lcz_bench_queue PRIVATE lcz_log_system)
