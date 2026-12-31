@@ -467,6 +467,24 @@ TEST(LoggerFrontendTest, AsyncLoggerOwnsArgumentsAfterCallReturns)
               sink->output());
 }
 
+TEST(LoggerFrontendTest, AsyncLoggerPreservesEmbeddedNulAndBinaryPayload)
+{
+    auto sink = std::make_shared<CaptureSink>();
+    auto logger = std::make_shared<lcz::AsyncLogger>(
+        "async_binary",
+        std::make_shared<lcz::Formatter>("%m"),
+        lcz::LogLevel::value::DEBUG,
+        std::vector<lcz::LogSink::ptr>{sink},
+        lcz::AsyncType::ASYNC_SAFE);
+
+    const std::string payload("head\0tail\x7f", 10);
+    logger->log(lcz::LogLevel::Info, "{}", std::string_view(payload));
+    logger.reset();
+
+    EXPECT_EQ(1u, sink->calls());
+    EXPECT_EQ(payload, sink->output());
+}
+
 // -----------------------------------------------------------------------------
 // §7 Formatter 两条路径一致
 // -----------------------------------------------------------------------------

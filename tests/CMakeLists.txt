@@ -26,6 +26,7 @@ endif()
 function(add_lcz_log_test name)
     add_executable(${name} ${name}.cc)
     target_link_libraries(${name} PRIVATE lcz_log_system ${GTEST_TARGET})
+    lcz_apply_sanitizers(${name})
     add_test(NAME ${name} COMMAND ${name})
     set_tests_properties(${name} PROPERTIES TIMEOUT 30)
 endfunction()
@@ -36,3 +37,12 @@ add_lcz_log_test(test_async_looper)
 add_lcz_log_test(test_logger_manager)
 add_lcz_log_test(test_logger_frontend)
 add_lcz_log_test(test_sink_layer)
+
+# 独立的并发压力测试目标：迭代次数/时长可通过环境变量配置，默认短跑。
+add_executable(lcz_log_system_stress_tests test_concurrency_stress.cc)
+target_link_libraries(lcz_log_system_stress_tests PRIVATE lcz_log_system ${GTEST_TARGET})
+lcz_apply_sanitizers(lcz_log_system_stress_tests)
+add_test(NAME concurrency_stress COMMAND lcz_log_system_stress_tests)
+set_tests_properties(concurrency_stress PROPERTIES
+    TIMEOUT ${LCZ_LOG_SYSTEM_STRESS_TIMEOUT}
+    LABELS "stress")

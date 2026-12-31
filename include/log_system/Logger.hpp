@@ -679,7 +679,7 @@ protected:
                 SinkResult result;
                 try
                 {
-                    result = sink->log(record.data(), record.size());
+                    result = sink->log(record, record.size());
                 }
                 catch (const std::exception& e)
                 {
@@ -913,7 +913,10 @@ public:
 
     virtual void log(std::span<const char> data) override
     {
-        _looper->push(data.data(), data.size()); // 已线程安全，push 内立即拷贝
+        // 显式按 span 长度构造 string_view，避免含 NUL 的二进制负载被 strlen 截断。
+        const std::string_view record =
+            data.empty() ? std::string_view{} : std::string_view(data.data(), data.size());
+        _looper->push(record); // 已线程安全，push 内立即拷贝
     }
 
     void reallog(Buffer& buf)

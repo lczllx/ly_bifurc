@@ -1,0 +1,293 @@
+# =============================================================================
+# GitHub Actions CI for lcz_log_system
+# -----------------------------------------------------------------------------
+# 覆盖 M5 质量配置，所有 sanitizer/基准目标都保持可选，不改变普通库构建：
+#   1. build-and-test：Release 构建全部单元测试与默认并发压力测试，并额外
+#      运行一次规模更大的有界压力负载。
+#   2. sanitizers：ASan+UBSan 运行全部测试；TSan 只运行并发相关测试。Sanitizer
+#      标志仅通过 LCZ_LOG_SYSTEM_SANITIZER 加到测试目标，两者不组合启用。
+#   3. benchmarks：用源码构建固定版本 Google Benchmark，确认 lcz_bench_stages
+#      与 lcz_bench_queue 都生成，执行短冒烟并检查正确性标记；不设性能阈值。
+#   4. install-consumer：安装到临时前缀，检查公开头文件/CMake 包、无源码树路径
+#      或 sanitizer 标志泄漏，再用独立 CMake 工程 find_package 并运行。
+#
+# 依赖说明：ubuntu-22.04 的 libfmt-dev 8.1.1 缺少 fmt/std.h，fmt 9.x 也缺少
+# basic_format_string::get；因此构建统一由 FetchContent 使用固定版本 fmt 12.2.0，
+# install-consumer 单独把同版本 fmt 安装到临时前缀供下游 find_package(fmt CONFIG)。
+# =============================================================================
+
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake g++ make \
+            libgtest-dev libjsoncpp-dev
+
+      - name: Configure
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLCZ_LOG_SYSTEM_BUILD_TESTS=ON \
+            -DCMAKE_DISABLE_FIND_PACKAGE_fmt=TRUE
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Run unit and default stress tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Run amplified bounded stress workload
+        env:
+          LCZ_STRESS_PRODUCERS: 8
+          LCZ_STRESS_RECORDS: 5000
+          LCZ_STRESS_ITERATIONS: 2000
+          LCZ_STRESS_DURATION_MS: 1000
+        run: ./build/bin/lcz_log_system_stress_tests
+
+  sanitizers:
+    name: Sanitizers (${{ matrix.name }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: asan-ubsan
+            sanitizer: address,undefined
+            build_type: Debug
+          - name: tsan
+            sanitizer: thread
+            build_type: RelWithDebInfo
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake g++ make \
+            libgtest-dev libjsoncpp-dev
+
+      - name: Configure with sanitizer
+        run: |
+          cmake -S . -B build-${{ matrix.name }} \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DLCZ_LOG_SYSTEM_BUILD_TESTS=ON \
+            -DLCZ_LOG_SYSTEM_SANITIZER="${{ matrix.sanitizer }}" \
+            -DCMAKE_DISABLE_FIND_PACKAGE_fmt=TRUE
+
+      - name: Build
+        run: cmake --build build-${{ matrix.name }} -j"$(nproc)"
+
+      - name: Run ASan + UBSan tests
+        if: matrix.sanitizer == 'address,undefined'
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ctest --test-dir build-${{ matrix.name }} --output-on-failure
+
+      - name: Run TSan concurrency tests
+        if: matrix.sanitizer == 'thread'
+        env:
+          TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
+        run: |
+          ctest --test-dir build-${{ matrix.name }} --output-on-failure \
+            -R 'test_async_looper|test_logger_manager|concurrency_stress'
+
+  benchmarks:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake g++ make libjsoncpp-dev
+
+      - name: Build and install Google Benchmark 1.9.5
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/benchmark-1.9.5.tar.gz \
+            https://github.com/google/benchmark/archive/refs/tags/v1.9.5.tar.gz
+          echo "9631341c82bac4a288bef951f8b26b41f69021794184ece969f8473977eaa340  /tmp/benchmark-1.9.5.tar.gz" \
+            | sha256sum -c -
+          rm -rf /tmp/benchmark-src /tmp/benchmark-build /tmp/benchmark-prefix
+          mkdir -p /tmp/benchmark-src
+          tar -xzf /tmp/benchmark-1.9.5.tar.gz -C /tmp/benchmark-src --strip-components=1
+          cmake -S /tmp/benchmark-src -B /tmp/benchmark-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/tmp/benchmark-prefix \
+            -DBENCHMARK_ENABLE_TESTING=OFF \
+            -DBENCHMARK_ENABLE_GTEST_TESTS=OFF
+          cmake --build /tmp/benchmark-build -j"$(nproc)"
+          cmake --install /tmp/benchmark-build
+
+      - name: Configure
+        run: |
+          cmake -S . -B build-bench \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLCZ_LOG_SYSTEM_BUILD_TESTS=OFF \
+            -DLCZ_LOG_SYSTEM_BUILD_BENCHMARKS=ON \
+            -DCMAKE_DISABLE_FIND_PACKAGE_fmt=TRUE \
+            -Dbenchmark_DIR=/tmp/benchmark-prefix/lib/cmake/benchmark
+
+      - name: Build benchmark targets
+        run: |
+          cmake --build build-bench --target lcz_bench_stages lcz_bench_queue -j"$(nproc)"
+          # 避免 Google Benchmark 缺失时只打印跳过提示却让该 job 仍然全绿。
+          test -x build-bench/bin/lcz_bench_stages
+          test -x build-bench/bin/lcz_bench_queue
+
+      - name: Run benchmark smoke checks
+        run: |
+          set -euo pipefail
+          # 只验证阶段基准可运行、输出包含预期阶段与分配计数；不比较性能数值。
+          ./build-bench/bin/lcz_bench_stages \
+            --benchmark_min_time=0.02s --benchmark_format=console \
+            | tee /tmp/stage_bench.out
+          grep -q 'LevelFiltering/FilteredMessage' /tmp/stage_bench.out
+          grep -q 'alloc_calls_per_op=0' /tmp/stage_bench.out
+          grep -q 'QueueSubmission/ProducerSide' /tmp/stage_bench.out
+
+          # 队列基准的 validation 是正确性检查（accepted/consumed/Sink 无错误）。
+          ./build-bench/bin/lcz_bench_queue \
+            --design baseline --producers 2 --record-size 64 --records 200 \
+            --workload minimal --capacity-bytes 65536 --latency 0 --pin 0 \
+            | tee /tmp/queue_bench.out
+          grep -qx 'validation=PASS' /tmp/queue_bench.out
+
+  install-consumer:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake g++ make libjsoncpp-dev
+
+      - name: Build and install fmt 12.2.0
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/fmt-12.2.0.tar.gz \
+            https://github.com/fmtlib/fmt/archive/refs/tags/12.2.0.tar.gz
+          echo "8b852bb5aa6e7d8564f9e81394055395dd1d1936d38dfd3a17792a02bebd7af0  /tmp/fmt-12.2.0.tar.gz" \
+            | sha256sum -c -
+          rm -rf /tmp/fmt-src /tmp/fmt-build /tmp/deps
+          mkdir -p /tmp/fmt-src
+          tar -xzf /tmp/fmt-12.2.0.tar.gz -C /tmp/fmt-src --strip-components=1
+          cmake -S /tmp/fmt-src -B /tmp/fmt-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/tmp/deps \
+            -DFMT_DOC=OFF -DFMT_TEST=OFF -DFMT_INSTALL=ON
+          cmake --build /tmp/fmt-build -j"$(nproc)"
+          cmake --install /tmp/fmt-build
+
+      - name: Build and install lcz_log_system
+        run: |
+          set -euo pipefail
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLCZ_LOG_SYSTEM_BUILD_TESTS=OFF \
+            -DCMAKE_PREFIX_PATH=/tmp/deps
+          cmake --build build -j"$(nproc)"
+          rm -rf /tmp/lcz_install
+          cmake --install build --prefix /tmp/lcz_install
+
+          test -f /tmp/lcz_install/include/log_system/lcz_log.h
+          test -f /tmp/lcz_install/include/log_system/detail/arg_codec.hpp
+          test -f /tmp/lcz_install/lib/cmake/lcz_log_system/lcz_log_systemConfig.cmake
+          # 安装树不得残留源码树绝对路径或 sanitizer 编译标志。
+          ! grep -R -F "$PWD" /tmp/lcz_install
+          ! grep -R -F "fsanitize" /tmp/lcz_install
+
+      - name: Build and run independent CMake consumer
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/lcz_consumer
+          mkdir -p /tmp/lcz_consumer
+          cat > /tmp/lcz_consumer/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(lcz_consumer LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          find_package(lcz_log_system 1.0 CONFIG REQUIRED)
+          add_executable(lcz_consumer main.cc)
+          target_link_libraries(lcz_consumer PRIVATE lcz::log_system)
+          EOF
+          cat > /tmp/lcz_consumer/main.cc <<'EOF'
+          #include <iostream>
+          #include <memory>
+          #include <string>
+          #include <vector>
+
+          #include "log_system/lcz_log.h"
+
+          class RecordingSink : public lcz::LogSink {
+          public:
+              lcz::SinkResult log(std::string_view data, size_t len) override
+              {
+                  if (len > data.size())
+                      return lcz::SinkResult::failure(
+                          lcz::SinkErrorCode::InvalidArgument, "bad len");
+                  output.append(data.data(), len);
+                  return lcz::SinkResult::success();
+              }
+              std::string output;
+          };
+
+          int main()
+          {
+              auto sink = std::make_shared<RecordingSink>();
+              auto logger = std::make_shared<lcz::AsyncLogger>(
+                  "consumer", std::make_shared<lcz::Formatter>("%m"),
+                  lcz::LogLevel::value::INFO, std::vector<lcz::LogSink::ptr>{sink},
+                  lcz::AsyncType::ASYNC_SAFE);
+              logger->log(lcz::LogLevel::value::INFO, "hello {}", 42);
+              logger->flush();
+              logger.reset();
+              if (sink->output != "hello 42") {
+                  std::cerr << "unexpected output: " << sink->output << std::endl;
+                  return 1;
+              }
+              std::cout << "CONSUMER_OK" << std::endl;
+              return 0;
+          }
+          EOF
+          cmake -S /tmp/lcz_consumer -B /tmp/lcz_consumer/build \
+            -DCMAKE_PREFIX_PATH="/tmp/lcz_install;/tmp/deps"
+          cmake --build /tmp/lcz_consumer/build -j"$(nproc)"
+          /tmp/lcz_consumer/build/lcz_consumer | tee /tmp/consumer.out
+          grep -qx 'CONSUMER_OK' /tmp/consumer.out

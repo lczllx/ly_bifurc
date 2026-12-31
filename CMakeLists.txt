@@ -13,6 +13,59 @@ if(LCZ_LOG_SYSTEM_TOP_LEVEL)
 
     option(LCZ_LOG_SYSTEM_BUILD_TESTS "Build unit tests (requires GoogleTest)" OFF)
     option(LCZ_LOG_SYSTEM_BUILD_BENCHMARKS "Build queue benchmarks" OFF)
+    set(LCZ_LOG_SYSTEM_SANITIZER "" CACHE STRING
+        "Sanitizer for test/benchmark targets only: empty, address, undefined, address,undefined, or thread")
+    set_property(CACHE LCZ_LOG_SYSTEM_SANITIZER PROPERTY STRINGS
+        "" address undefined "address,undefined" thread)
+    set(LCZ_LOG_SYSTEM_STRESS_TIMEOUT 120 CACHE STRING
+        "CTest timeout (seconds) for the bounded concurrency stress tests")
+
+    string(REPLACE "," ";" _lcz_sanitize_list "${LCZ_LOG_SYSTEM_SANITIZER}")
+    set(LCZ_LOG_SYSTEM_SANITIZER_FLAGS "")
+    set(_lcz_sanitize_seen "")
+    foreach(_lcz_sanitize IN LISTS _lcz_sanitize_list)
+        string(STRIP "${_lcz_sanitize}" _lcz_sanitize)
+        if(_lcz_sanitize STREQUAL "")
+            continue()
+        endif()
+        if(NOT _lcz_sanitize MATCHES "^(address|undefined|thread)$")
+            message(FATAL_ERROR
+                "LCZ_LOG_SYSTEM_SANITIZER: unsupported value '${LCZ_LOG_SYSTEM_SANITIZER}' "
+                "(expected empty, address, undefined, address,undefined, or thread)")
+        endif()
+        if(_lcz_sanitize IN_LIST _lcz_sanitize_seen)
+            message(FATAL_ERROR
+                "LCZ_LOG_SYSTEM_SANITIZER: duplicate token '${_lcz_sanitize}'")
+        endif()
+        list(APPEND _lcz_sanitize_seen "${_lcz_sanitize}")
+    endforeach()
+    if("thread" IN_LIST _lcz_sanitize_seen AND "address" IN_LIST _lcz_sanitize_seen)
+        message(FATAL_ERROR
+            "LCZ_LOG_SYSTEM_SANITIZER: thread and address sanitizers cannot be combined")
+    endif()
+    if("thread" IN_LIST _lcz_sanitize_seen AND "undefined" IN_LIST _lcz_sanitize_seen)
+        message(FATAL_ERROR
+            "LCZ_LOG_SYSTEM_SANITIZER: use either thread or address,undefined")
+    endif()
+    if(NOT LCZ_LOG_SYSTEM_SANITIZER STREQUAL "")
+        if(NOT CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+            message(FATAL_ERROR
+                "LCZ_LOG_SYSTEM_SANITIZER requires GCC or Clang (found ${CMAKE_CXX_COMPILER_ID})")
+        endif()
+        if("address" IN_LIST _lcz_sanitize_seen)
+            list(APPEND LCZ_LOG_SYSTEM_SANITIZER_FLAGS
+                -fsanitize=address -fno-omit-frame-pointer)
+        endif()
+        if("undefined" IN_LIST _lcz_sanitize_seen)
+            list(APPEND LCZ_LOG_SYSTEM_SANITIZER_FLAGS
+                -fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+        endif()
+        if("thread" IN_LIST _lcz_sanitize_seen)
+            list(APPEND LCZ_LOG_SYSTEM_SANITIZER_FLAGS
+                -fsanitize=thread -fno-omit-frame-pointer)
+        endif()
+        message(STATUS "Sanitizer flags (tests/benchmarks only): ${LCZ_LOG_SYSTEM_SANITIZER_FLAGS}")
+    endif()
 
     set(CMAKE_CXX_STANDARD 20)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -28,6 +81,15 @@ if(LCZ_LOG_SYSTEM_TOP_LEVEL)
     if(NOT CMAKE_BUILD_TYPE)
         set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
     endif()
+
+    # 只给测试/基准目标加 sanitizer，不改接口库的 INTERFACE 编译选项，避免
+    # 通过 add_subdirectory 或安装包污染下游消费者。
+    function(lcz_apply_sanitizers target)
+        if(LCZ_LOG_SYSTEM_SANITIZER_FLAGS)
+            target_compile_options(${target} PRIVATE ${LCZ_LOG_SYSTEM_SANITIZER_FLAGS})
+            target_link_options(${target} PRIVATE ${LCZ_LOG_SYSTEM_SANITIZER_FLAGS})
+        endif()
+    endfunction()
 endif()
 
 find_package(Threads REQUIRED)

@@ -1,10 +1,20 @@
-# Queue 基准测试
+# 基准测试
 
-`bench_queue.cc` 用于对比当前 `AsyncLooper` 双缓冲队列与隔离的 per-thread SPSC
-原型（`spsc_queue_prototype.hpp`，仅存在于 `benchmarks/`，不进入公开头文件、不安装）。
-两者复用同一条记录表示、同一套消费者回调、同一容量预算和同一套计时逻辑。
+本目录包含两类可选基准：
 
-## 构建与运行
+- `bench_queue.cc`（目标 `lcz_bench_queue`）：对比当前 `AsyncLooper` 双缓冲队列与
+  隔离的 per-thread SPSC 原型，并测量吞吐、producer/端到端尾延迟、背压、容量/
+  内存、生命周期与 shutdown drain。SPSC 原型（`spsc_queue_prototype.hpp`，仅存在
+  于 `benchmarks/`，不进入公开头文件、不安装）仅用于基准对比；生产队列仍是
+  双缓冲，原型未接入 `AsyncLooper`、Logger 或公开 API。
+- `bench_stages.cc`（目标 `lcz_bench_stages`，可选）：Google Benchmark 阶段基准，
+  分别测量级别过滤、消息格式化、`Logmsg` 构造、生产者侧队列提交与端到端日志，
+  并报告分配次数/字节；需要环境中可发现 Google Benchmark 包。
+
+两类基准都通过 `-DLCZ_LOG_SYSTEM_BUILD_BENCHMARKS=ON` 开启，不进入普通构建或
+公开 API。
+
+## 构建队列对比基准
 
 ```bash
 cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release \
@@ -65,6 +75,60 @@ cmake --build build-bench --target lcz_bench_queue -j"$(nproc)"
 - 公平性：每个生产者的 `consumer_consumed_min/max_per_producer` 与
   `consumer_max_e2e_spread_ns`。
 
+## Google Benchmark 阶段基准
+
+`lcz_bench_stages` 只在 `benchmarks/CMakeLists.txt` 的
+`find_package(benchmark CONFIG QUIET)` 同时找到 `benchmark::benchmark` 与
+`benchmark::benchmark_main` 时创建；找不到时会打印提示并跳过，`lcz_bench_queue`
+仍可正常构建。安装兼容当前工具链/运行库的 Google Benchmark 后，把它的前缀加入
+`CMAKE_PREFIX_PATH`（或显式传 `-Dbenchmark_DIR=/path/to/lib/cmake/benchmark`）：
+
+```bash
+cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release \
+  -DLCZ_LOG_SYSTEM_BUILD_TESTS=OFF \
+  -DLCZ_LOG_SYSTEM_BUILD_BENCHMARKS=ON \
+  -DCMAKE_PREFIX_PATH="/path/to/fmt/prefix;/path/to/benchmark/prefix"
+cmake --build build-bench --target lcz_bench_stages -j"$(nproc)"
+
+./build-bench/bin/lcz_bench_stages \
+  --benchmark_min_time=0.1s --benchmark_format=console
+```
+
+阶段与指标：
+
+- `LevelFiltering/ShouldLog`：不同负载级别下 `shouldLog()` 的调用点检查成本
+  （`--benchmark_filter` 可筛选单个阶段）。
+- `LevelFiltering/FilteredMessage`：被过滤消息路径（不编码、不格式化、不调用
+  Sink）。
+- `MessageFormatting/ReuseBuffer`：`Formatter::formatTo()` 复用已有 `std::string`
+  的格式化成本；`MessageFormatting/FreshString`：`Formatter::format()` 返回新
+  字符串的成本。
+- `LogmsgConstruction`：构造 `Logmsg` 的成本。
+- `QueueSubmission/ProducerSide`：直接调用 `AsyncLooper::push()` 的生产者侧成本，
+  报告 `accepted`、`rejected`、`accepted_per_sec`。
+- `QueueSubmission/AsyncLoggerProducer`：经 `AsyncLogger::log()` 的生产者侧成本
+  （包含格式化和入队，不包含消费端完成等待）。
+- `EndToEndLogging/SyncLogger`：同步日志完整路径；`EndToEndLogging/AsyncLoggerRoundTrip`
+  逐条提交并等待 Sink 计数确认一次异步往返（`delivered` 为完成的条数）。
+
+`alloc_calls_per_op` 与 `alloc_bytes_per_op` 是线程局部的分配计数：本基准在
+可执行文件内替换全局 `operator new`/`delete`（转发到 `malloc`/`free`），只在被测
+操作作用域内计数，setup、析构、Google Benchmark 自身及非被测线程不计入。这些
+数字用于阶段间相对比较，不是通用内存分析器。队列尾延迟/背压/内存与 shutdown
+drain 的分布指标由 `lcz_bench_queue` 提供。
+
+## 性能回归使用策略
+
+- 共享或 noisy 的 CI/runner 上不设置硬性能阈值；基准输出只作为信息记录，用于
+  观察明显回归趋势。
+- 基准自身的正确性/参数校验（例如队列基准的 `validation`）应通过；短时间冒烟
+  运行可作为快速检查。
+- 只有在受控、可重复的 runner 上（固定硬件、编译器、构建类型、CPU 绑定与
+  workload，并有稳定性证据/可比基线）才使用硬阈值；比较需考虑噪声容差或同一次
+  运行内的配对基线。
+- 回归观察至少覆盖吞吐、producer 与端到端尾延迟、分配行为、背压阻塞比例、
+  容量/内存和 shutdown drain 时间；保持规则小而可维护，不引入额外监控平台。
+
 ## 说明
 
 - 本机为 4 vCPU（2 socket × 2 core，NUMA node0=CPU0-1，node1=CPU2-3），
@@ -73,4 +137,8 @@ cmake --build build-bench --target lcz_bench_queue -j"$(nproc)"
 - `spsc` 的轮询空闲策略（`--spsc-idle poll`）在队列暂时为空时会让消费线程持续
   占用 CPU；`--spsc-idle sleep` 在短暂 yield 后改用带超时的 condvar 等待，用来
   观察延迟/CPU 取舍。
-- 原型仅用于基准对比，未接入 `AsyncLooper`、Logger 或公开 API。
+- 原型仅用于基准对比，未接入 `AsyncLooper`、Logger 或公开 API。M4 的结论是
+  生产队列继续使用双缓冲：在上述本地测量中 SPSC 的 minimal/高竞争吞吐最高约快
+  7.8 倍，但 `FileSink` workload 吞吐持平，且 SPSC 的端到端/producer p99、慢
+  消费者 p99、生命周期/内存开销与固定容量更不利；因此只保留为 `--design spsc`
+  的对比选项。
