@@ -94,6 +94,13 @@ endif()
 
 find_package(Threads REQUIRED)
 
+# DOWNLOAD_EXTRACT_TIMESTAMP 是 CMake 3.24 才支持的 ExternalProject 关键字；
+# 在更老的 CMake 上会被当成 URL 参数的附加项而解析报错，故按版本条件添加。
+set(_lcz_fetch_timestamp_args "")
+if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+    set(_lcz_fetch_timestamp_args DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+endif()
+
 # {fmt}: 优先使用宿主/系统提供的包；没有时回退到固定版本源码构建。
 if(NOT TARGET fmt::fmt-header-only)
     find_package(fmt CONFIG QUIET)
@@ -106,7 +113,7 @@ if(NOT TARGET fmt::fmt-header-only)
     FetchContent_Declare(fmt
         URL https://github.com/fmtlib/fmt/archive/refs/tags/12.2.0.tar.gz
         URL_HASH SHA256=8b852bb5aa6e7d8564f9e81394055395dd1d1936d38dfd3a17792a02bebd7af0
-        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        ${_lcz_fetch_timestamp_args}
     )
     FetchContent_MakeAvailable(fmt)
 endif()
@@ -131,7 +138,7 @@ if(NOT TARGET JsonCpp::JsonCpp)
     FetchContent_Declare(jsoncpp
         URL https://github.com/open-source-parsers/jsoncpp/archive/refs/tags/1.9.6.tar.gz
         URL_HASH SHA256=f93b6dd7ce796b13d02c108bc9f79812245a82e577581c4c9aabe57075c90ea2
-        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        ${_lcz_fetch_timestamp_args}
     )
     FetchContent_MakeAvailable(jsoncpp)
     if(NOT TARGET JsonCpp::JsonCpp)
