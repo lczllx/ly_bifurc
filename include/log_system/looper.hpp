@@ -138,7 +138,6 @@ namespace lcz
                     _cond_con.notify_all();
                     _cond_drain.notify_all();
                 }
-                _thread.request_stop();
                 if (_thread.joinable())
                 {
                     _thread.join();
